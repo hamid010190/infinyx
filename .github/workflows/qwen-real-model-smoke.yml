@@ -1,0 +1,120 @@
+name: Qwen3-4B real-model smoke test
+
+on:
+  push:
+    branches:
+      - integration/cloudflare-qwen-gateway
+    paths:
+      - ".github/workflows/qwen-real-model-smoke.yml"
+      - "cloudflare/**"
+      - "docs/integration/QWEN3-4B-COLAB-BRIDGE.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen-real-model-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qwen3-cpu-inference:
+    name: Run real Qwen3-4B on hosted CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential git libcurl4-openssl-dev
+
+      - name: Build llama.cpp (CPU)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=OFF \
+            -DLLAMA_CURL=ON
+          cmake --build /tmp/llama.cpp/build --config Release --target llama-server -j 4
+
+      - name: Start Qwen3-4B (Q4_K_M)
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/llama.cpp/build/bin/llama-server \
+            -hf Qwen/Qwen3-4B-GGUF:Q4_K_M \
+            --host 127.0.0.1 \
+            --port 8080 \
+            --ctx-size 2048 \
+            --n-gpu-layers 0 \
+            > /tmp/qwen-server.log 2>&1 &
+          echo $! > /tmp/qwen-server.pid
+          for i in $(seq 1 180); do
+            if curl --silent --fail http://127.0.0.1:8080/health >/dev/null; then
+              echo "Qwen server is healthy."
+              exit 0
+            fi
+            if ! kill -0 "$(cat /tmp/qwen-server.pid)" 2>/dev/null; then
+              cat /tmp/qwen-server.log
+              exit 1
+            fi
+            sleep 5
+          done
+          cat /tmp/qwen-server.log
+          echo "Timed out waiting for Qwen server."
+          exit 1
+
+      - name: Verify real Persian chat completion
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+
+          payload = {
+              "model": "Qwen/Qwen3-4B-GGUF",
+              "messages": [
+                  {
+                      "role": "system",
+                      "content": "You are a helpful assistant. Reply briefly in Persian."
+                  },
+                  {
+                      "role": "user",
+                      "content": "در یک جمله بگو INFINYX برای چه چیزی می‌تواند از یک مدل زبانی استفاده کند؟"
+                  }
+              ],
+              "temperature": 0.2,
+              "max_tokens": 96
+          }
+          request = urllib.request.Request(
+              "http://127.0.0.1:8080/v1/chat/completions",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=300) as response:
+              result = json.loads(response.read())
+          answer = result["choices"][0]["message"]["content"].strip()
+          if not answer:
+              raise SystemExit("Model returned an empty answer")
+          print("REAL_MODEL_INFERENCE_OK")
+          print("Model:", result.get("model", "reported by server"))
+          print("Persian answer:", answer)
+          PY
+
+      - name: Show server log on failure
+        if: failure()
+        run: |
+          if [ -f /tmp/qwen-server.log ]; then
+            tail -n 160 /tmp/qwen-server.log
+          fi
+
+      - name: Stop model server
+        if: always()
+        run: |
+          if [ -f /tmp/qwen-server.pid ]; then
+            kill "$(cat /tmp/qwen-server.pid)" 2>/dev/null || true
+          fi
